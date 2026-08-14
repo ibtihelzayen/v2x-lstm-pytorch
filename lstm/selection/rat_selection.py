@@ -24,7 +24,11 @@ import numpy as np
 import scipy.stats as st
 from tabulate import tabulate
 import folium
-from keras.models import load_model
+from learning.model import (
+    build_model,
+    device,
+    automatic_train
+)
 
 from config import (
     MODEL_DIR, OUTPUT_DIR, TIMESTEPS, TARGET_COLS, RATS, MODELS,

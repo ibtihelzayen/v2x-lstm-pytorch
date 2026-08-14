@@ -3,7 +3,8 @@ Tests for learning/model.py - Neural network model definitions and data generato
 """
 import pytest
 import numpy as np
-import keras
+import torch
+import torch.nn as nn
 import sys
 import os
 
@@ -20,10 +21,9 @@ class TestBuildModel:
         model = build_model('lstm', timesteps=10, features=6)
 
         assert model is not None
-        # Check input shape
-        assert model.input_shape == (None, 10, 6)
-        # Check outputs
-        assert len(model.outputs) == 2
+        assert model.timesteps == 10
+        assert model.features == 6
+        assert isinstance(model.net.rnn, nn.LSTM)
 
     def test_build_gru_model(self):
         """GRU model should be built with correct architecture."""
@@ -32,8 +32,7 @@ class TestBuildModel:
         model = build_model('gru', timesteps=10, features=6)
 
         assert model is not None
-        assert model.input_shape == (None, 10, 6)
-        assert len(model.outputs) == 2
+        assert isinstance(model.net.rnn, nn.GRU)
 
     def test_build_rnn_model(self):
         """SimpleRNN model should be built with correct architecture."""
@@ -42,8 +41,7 @@ class TestBuildModel:
         model = build_model('rnn', timesteps=10, features=6)
 
         assert model is not None
-        assert model.input_shape == (None, 10, 6)
-        assert len(model.outputs) == 2
+        assert isinstance(model.net.rnn, nn.RNN)
 
     def test_build_model_invalid_type(self):
         """Invalid model type should raise ValueError."""
@@ -52,17 +50,16 @@ class TestBuildModel:
         with pytest.raises(ValueError, match="Unknown model type"):
             build_model('transformer', timesteps=10, features=6)
 
-    def test_model_output_names(self):
-        """Model outputs should be named 'latency_ms' and 'pdr'."""
+    def test_model_output_heads(self):
+        """Model should expose separate latency_ms and pdr output heads."""
         from learning.model import build_model
 
         model = build_model('lstm', timesteps=10, features=6)
 
-        # Check output layer names (the Dense layers that produce outputs)
-        output_layer_names = [layer.name for layer in model.layers if isinstance(layer, keras.layers.Dense)]
-        # Check that latency_ms and pdr output layers exist
-        assert any('latency' in name for name in output_layer_names)
-        assert any('pdr' in name for name in output_layer_names)
+        assert isinstance(model.net.latency_head, nn.Linear)
+        assert isinstance(model.net.pdr_head, nn.Linear)
+        assert model.net.latency_head.out_features == 1
+        assert model.net.pdr_head.out_features == 1
 
     def test_model_different_features(self):
         """Model should handle different feature counts."""
@@ -70,11 +67,11 @@ class TestBuildModel:
 
         # PC5 has 4 features
         model_pc5 = build_model('lstm', timesteps=10, features=4)
-        assert model_pc5.input_shape == (None, 10, 4)
+        assert model_pc5.net.rnn.input_size == 4
 
         # 5G has 6 features
         model_5g = build_model('lstm', timesteps=10, features=6)
-        assert model_5g.input_shape == (None, 10, 6)
+        assert model_5g.net.rnn.input_size == 6
 
     def test_model_prediction_shape(self):
         """Model predictions should have correct shape."""
@@ -82,14 +79,59 @@ class TestBuildModel:
 
         model = build_model('lstm', timesteps=10, features=6)
 
-        # Create dummy input
         dummy_input = np.random.rand(5, 10, 6)
         predictions = model.predict(dummy_input, verbose=0)
 
-        # Should return list of 2 outputs
+        # Should return list of 2 outputs (latency_ms, pdr)
         assert len(predictions) == 2
         assert predictions[0].shape == (5, 1)  # latency
         assert predictions[1].shape == (5, 1)  # pdr
+
+    def test_model_predictions_in_unit_range(self):
+        """Sigmoid output heads should keep predictions within [0, 1]."""
+        from learning.model import build_model
+
+        model = build_model('gru', timesteps=10, features=6)
+        dummy_input = np.random.rand(8, 10, 6)
+        latency, pdr = model.predict(dummy_input, verbose=0)
+
+        assert np.all(latency >= 0.0) and np.all(latency <= 1.0)
+        assert np.all(pdr >= 0.0) and np.all(pdr <= 1.0)
+
+    def test_model_save_and_load_roundtrip(self, tmp_path):
+        """A saved model should reload with matching weights and predictions."""
+        from learning.model import build_model, load_model
+
+        model = build_model('lstm', timesteps=10, features=6)
+        dummy_input = np.random.rand(3, 10, 6)
+        before = model.predict(dummy_input, verbose=0)
+
+        save_path = tmp_path / "lstm_5g_123.keras"
+        model.save(str(save_path))
+        assert save_path.exists()
+
+        reloaded = load_model(str(save_path), custom_objects={"rmse": None})
+        after = reloaded.predict(dummy_input, verbose=0)
+
+        np.testing.assert_allclose(before[0], after[0], atol=1e-6)
+        np.testing.assert_allclose(before[1], after[1], atol=1e-6)
+
+    def test_model_fit_reduces_or_tracks_loss(self):
+        """fit() should run and populate a history with the expected keys."""
+        from learning.model import build_model
+
+        model = build_model('lstm', timesteps=5, features=3)
+        X = np.random.rand(20, 5, 3)
+        y_dict = {
+            "latency_ms": np.random.rand(20),
+            "pdr": np.random.rand(20),
+        }
+
+        history = model.fit(X, y_dict, epochs=2, batch_size=4, verbose=0)
+
+        for key in ("loss", "latency_ms_loss", "pdr_loss", "latency_ms_rmse", "pdr_rmse"):
+            assert key in history.history
+            assert len(history.history[key]) == 2
 
 
 class TestDataStreamGenerator:
@@ -235,10 +277,9 @@ class TestRmseMetric:
     def test_rmse_identical_values(self):
         """RMSE should be 0 for identical predictions and targets."""
         from learning.model import rmse
-        import tensorflow as tf
 
-        y_true = tf.constant([1.0, 2.0, 3.0])
-        y_pred = tf.constant([1.0, 2.0, 3.0])
+        y_true = torch.tensor([1.0, 2.0, 3.0])
+        y_pred = torch.tensor([1.0, 2.0, 3.0])
 
         result = rmse(y_true, y_pred)
 
@@ -247,10 +288,9 @@ class TestRmseMetric:
     def test_rmse_known_value(self):
         """RMSE should match expected value for known inputs."""
         from learning.model import rmse
-        import tensorflow as tf
 
-        y_true = tf.constant([1.0, 2.0, 3.0, 4.0])
-        y_pred = tf.constant([2.0, 3.0, 4.0, 5.0])  # All off by 1
+        y_true = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        y_pred = torch.tensor([2.0, 3.0, 4.0, 5.0])  # All off by 1
 
         result = rmse(y_true, y_pred)
 
@@ -260,10 +300,9 @@ class TestRmseMetric:
     def test_rmse_varied_errors(self):
         """RMSE should be computed correctly with varied errors."""
         from learning.model import rmse
-        import tensorflow as tf
 
-        y_true = tf.constant([0.0, 0.0, 0.0, 0.0])
-        y_pred = tf.constant([1.0, 2.0, 3.0, 4.0])
+        y_true = torch.tensor([0.0, 0.0, 0.0, 0.0])
+        y_pred = torch.tensor([1.0, 2.0, 3.0, 4.0])
 
         result = rmse(y_true, y_pred)
 

@@ -2,20 +2,27 @@
 Main entry point for LSTM/GRU/RNN model training and prediction.
 
 This module handles:
+
 - Model training from raw CSV log files or preprocessed NPZ archives
 - Incremental learning with new data
 - Training metrics logging to CSV
 - Automatic retraining workflow
 
 Usage:
-    python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --data /path/to/logs
-    python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --npz /path/to/preprocessed.npz
+python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --data /path/to/logs
+python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --npz /path/to/preprocessed.npz
 """
+
 import sys
 import os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+sys.path.insert(
+    0,
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 import time
@@ -31,19 +38,66 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 
-from keras.callbacks import EarlyStopping, Callback
-from keras.models import load_model
+
+# ===========================================================================
+# MODIFICATION 1
+# ===========================================================================
+# AVANT :
+#
+# from keras.callbacks import EarlyStopping, Callback
+# from keras.models import load_model
+#
+# Ces imports ne sont plus nécessaires car le projet utilise maintenant
+# PyTorch.
+#
+# EarlyStopping et Callback ont été recréés dans learning.model.py
+# sous forme de classes compatibles avec l'ancien code Keras.
+#
+# load_model est également notre fonction PyTorch-compatible définie
+# dans learning.model.py.
+#
+# On importe donc directement ces éléments depuis learning.model.
+# ===========================================================================
+
+from learning.model import (
+    build_model,
+    automatic_train,
+    rmse,
+    load_model,
+    EarlyStopping,
+    Callback,
+)
+
 
 import config
+
 from config import (
-    TIMESTEPS, EPOCHS, BATCH_SIZE, VALIDATION_SPLIT,
-    get_tx_interval_ms, PDR_WINDOW, TARGET_COLS, MODEL_DIR,
+    TIMESTEPS,
+    EPOCHS,
+    BATCH_SIZE,
+    VALIDATION_SPLIT,
+    get_tx_interval_ms,
+    PDR_WINDOW,
+    TARGET_COLS,
+    MODEL_DIR,
     FEATURES_COUNT,
 )
-from utils import find_files_with_string, get_latest_model, ensure_dir_exists
-from learning.data_preprocessing import preprocess_lstm_input, compute_pdr_rolling
-from learning.model import build_model, automatic_train, rmse
 
+from utils import (
+    find_files_with_string,
+    get_latest_model,
+    ensure_dir_exists,
+)
+
+from learning.data_preprocessing import (
+    preprocess_lstm_input,
+    compute_pdr_rolling,
+)
+
+
+# ===========================================================================
+# MetricsLogger
+# ===========================================================================
 
 class MetricsLogger(Callback):
     """
@@ -236,7 +290,7 @@ def train_single_model(model_type, timesteps, features, X_train, y_train_dict, r
                         callbacks=[metrics_logger, early_stopping],
                         validation_split=VALIDATION_SPLIT, verbose=1)
 
-    save_path = os.path.join(MODEL_DIR, f"{model_type}_{rat}_{int(time.time())}.keras")
+    save_path = os.path.join(MODEL_DIR, f"{model_type}_{rat}_{int(time.time())}.pth")
     model.save(save_path)
     print(f"{display_name} model saved to {save_path}")
 

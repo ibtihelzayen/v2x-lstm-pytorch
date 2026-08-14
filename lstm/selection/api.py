@@ -6,30 +6,82 @@ functionality and exposes it through a clean API interface for integration with
 an external packet queue simulator.
 
 Architecture:
-    - RAT Selection (This Project): Decides WHICH network to use (strategic layer)
-    - Queue Simulator (External): Decides HOW to size packets (tactical layer)
+- RAT Selection (This Project): Decides WHICH network to use (strategic layer)
+- Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
+
 import os
 from typing import Optional, Dict, Tuple, List
+
 import numpy as np
 import pandas as pd
-from keras.models import load_model
+
+# ============================================================================
+# MODIFICATION 1 - SUPPRESSION DE KERAS
+# ============================================================================
+# AVANT :
+# from keras.models import load_model
+#
+# Maintenant, le modèle est chargé avec le load_model() compatible PyTorch
+# défini dans learning.model.
+#
+# Cela permet à api.py de continuer à utiliser :
+#     model.predict(...)
+#
+# sans avoir besoin de modifier toute la logique de RAT selection.
+# ============================================================================
+from learning.model import load_model
+
 
 from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome,
+    RATType,
+    NetworkState,
+    QueueContext,
+    RATDecision,
+    PacketSizeDecision,
+    TransmissionOutcome,
 )
+
 from config import (
-    MODEL_DIR, OUTPUT_DIR, TIMESTEPS, TARGET_COLS,
-    PDR_RELIABILITY_THRESHOLD, PDR_AVAILABILITY_THRESHOLD, LATENCY_TIE_MARGIN_MS,
+    MODEL_DIR,
+    OUTPUT_DIR,
+    TIMESTEPS,
+    TARGET_COLS,
+    PDR_RELIABILITY_THRESHOLD,
+    PDR_AVAILABILITY_THRESHOLD,
+    LATENCY_TIE_MARGIN_MS,
     PACKET_SIZE_BOUNDS,
-    create_gps_scaler, create_latency_scaler,
-    create_sinr_5g_scaler, create_rsrp_5g_scaler, create_rsrp_dsrc_scaler,
+    create_gps_scaler,
+    create_latency_scaler,
+    create_sinr_5g_scaler,
+    create_rsrp_5g_scaler,
+    create_rsrp_dsrc_scaler,
 )
+
 from queuesim.phy_layer import compute_contention_pdr
 from utils import get_latest_model
-from learning.model import rmse
-from learning.data_preprocessing import preprocess_lstm_input
+
+# ============================================================================
+# MODIFICATION 2 - SUPPRESSION DE L'IMPORT RMSE INUTILE
+# ============================================================================
+# AVANT :
+# from learning.model import rmse
+#
+# Avec notre nouveau load_model() PyTorch, custom_objects={"rmse": rmse}
+# n'est plus nécessaire.
+#
+# Le checkpoint PyTorch ne dépend pas de custom_objects comme Keras.
+# ============================================================================
+
+# ============================================================================
+# MODIFICATION 3 - SUPPRESSION DE preprocess_lstm_input
+# ============================================================================
+# AVANT :
+# from learning.data_preprocessing import preprocess_lstm_input
+#
+# Cet import n'est pas utilisé dans ce fichier.
+# Il n'a donc pas besoin d'être conservé pour la migration PyTorch.
+# ============================================================================
 
 
 class RATSelectionAPI:
