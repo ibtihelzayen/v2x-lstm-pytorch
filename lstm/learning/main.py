@@ -66,6 +66,7 @@ from learning.model import (
     load_model,
     EarlyStopping,
     Callback,
+    set_seed,
 )
 
 
@@ -186,6 +187,12 @@ def parse_args():
     parser.add_argument("--epochs", type=int, help="Number of training epochs (default: 100)")
     parser.add_argument("--model", type=str, required=True, choices=['lstm', 'gru', 'rnn'],
                         help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)")
+    parser.add_argument(
+    "--seed",
+    type=int,
+    default=42,
+    help="Random seed for reproducibility"
+)
     return parser.parse_args()
 
 
@@ -303,6 +310,7 @@ def main():
     ensure_dir_exists(config.OUTPUT_DIR)
 
     args = parse_args()
+    set_seed(args.seed)
 
     PATH = args.data
     PATH_NEW = args.new_data

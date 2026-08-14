@@ -56,26 +56,7 @@ def banner(msg: str) -> None:
     print("=" * 64)
     print()
 
-def get_latest_model(model_type, rat):
-    """
-    Find the latest PyTorch model for a given
-    model architecture and RAT.
-    """
 
-    pattern = os.path.join(
-        config.MODEL_DIR,
-        f"*{model_type}*{rat}*.pth"
-    )
-
-    models = glob.glob(pattern)
-
-    if not models:
-        return None
-
-    return max(
-        models,
-        key=os.path.getmtime
-    )
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="End-to-end RAT-selection pipeline",
@@ -104,7 +85,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                        help="RATs to train (default: 5g pc5 dsrc)")
     model.add_argument("--load", default="none",
                        help='Model loading: "none"=train fresh (default), '
-                            '"existing"=load latest, or path to .pth file')
+                            '"existing"=load latest, or path to .pth')
     model.add_argument("--epochs", type=int, default=0,
                        help="Training epochs (default: 100 from config)")
 
@@ -247,13 +228,13 @@ def stage_train(args) -> None:
     banner(f"Stage 3: Training models ({args.model} for: {' '.join(args.rats)})")
 
     from learning.main import load_csv_data, prepare_data, train_single_model
-    from learning.model import automatic_train, rmse
-    from learning.model import load_model
+    from learning.model import automatic_train, rmse, load_model
+
     from config import (
         TIMESTEPS, EPOCHS, PDR_WINDOW, FEATURES_COUNT,
         get_tx_interval_ms, MODEL_DIR, OUTPUT_DIR,
     )
-    from utils import find_files_with_string, ensure_dir_exists
+    from utils import find_files_with_string, get_latest_model, ensure_dir_exists
 
     ensure_dir_exists(MODEL_DIR)
     ensure_dir_exists(OUTPUT_DIR)
@@ -380,9 +361,9 @@ def stage_selection(args) -> None:
 
     from selection.rat_selection import (merge_csvs, get_predictions,
                                          select_best_rat, opportunistic_best_rat)
-    from learning.model import rmse
-    from learning.model import load_model
+    from learning.model import rmse, load_model
     from config import RATS, MODELS
+    from utils import get_latest_model
 
     INPUT = args.data
     MODEL_TYPE = args.model
