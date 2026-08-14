@@ -1,24 +1,9 @@
 """
 Neural network model definitions for RAT performance prediction.
 
-PyTorch implementation compatible with the existing main.py.
+PyTorch implementation compatible with the existing project.
 
-The public API intentionally remains compatible with the former
-TensorFlow/Keras implementation:
-
-    build_model()
-    model.fit()
-    model.predict()
-    model.evaluate()
-    model.save()
-    load_model()
-    EarlyStopping
-    Callback
-    DataStreamGenerator
-    automatic_train()
-    rmse()
-
-The training architecture remains:
+Architecture:
 
     Input
        |
@@ -30,12 +15,8 @@ The training architecture remains:
        |
        +------> pdr        (Dense(1, sigmoid))
 
-Important:
-    The random seed is NOT hard-coded here.
-
-    The project already exposes --seed through run_batch.
-    Therefore the seed should be propagated from run_batch to
-    the relevant random generators, including PyTorch.
+The implementation is designed to remain as close as possible
+to the original TensorFlow/Keras implementation.
 """
 
 import copy
@@ -63,48 +44,29 @@ from config import (
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
-# Backward compatibility with the existing pipeline
+
+# Backward compatibility
 device = DEVICE
 
+
 # ============================================================================
-# KERAS-COMPATIBILITY CONSTANTS
+# KERAS-COMPATIBILITY SETTINGS
 # ============================================================================
 
-# Keras Adam default epsilon.
-#
-# PyTorch normally uses 1e-8.
-# Keras uses 1e-7.
-#
-# We therefore explicitly use 1e-7 to stay closer to the original model.
+# Keras Adam uses epsilon = 1e-7.
 _ADAM_EPS = 1e-7
 
 
-_RNN_LAYERS = {
-    "lstm": nn.LSTM,
-    "gru": nn.GRU,
-    "rnn": nn.RNN,
-}
-
-
 # ============================================================================
-# OPTIONAL RANDOM SEED HELPER
+# RANDOM SEED
 # ============================================================================
 
 def set_seed(seed):
     """
-    Set the random seed for NumPy and PyTorch.
+    Set NumPy and PyTorch random seeds.
 
-    This function is intentionally NOT called automatically.
-
-    The seed should be provided by the upper-level application
-    (for example run_batch.py), which already receives --seed.
-
-    Example:
-
-        from learning.model import set_seed
-        set_seed(42)
-
-    This allows different experiments to use different seeds.
+    The seed is NOT automatically set here.
+    The upper-level program, such as run_batch.py, should call this function.
     """
 
     if seed is None:
@@ -112,34 +74,26 @@ def set_seed(seed):
 
     seed = int(seed)
 
-    # Python/NumPy randomness
     np.random.seed(seed)
 
-    # PyTorch CPU randomness
     torch.manual_seed(seed)
 
-    # PyTorch CUDA randomness
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
 
 
 # ============================================================================
-# REPRODUCIBILITY HELPER
+# DETERMINISTIC MODE
 # ============================================================================
 
 def set_deterministic(enabled=True):
     """
-    Enable/disable deterministic PyTorch behaviour.
-
-    This is optional because forcing complete determinism on GPU
-    can reduce performance.
-
-    The function is provided for experiments where reproducibility
-    is more important than maximum GPU performance.
+    Enable or disable deterministic PyTorch operations.
     """
 
     if enabled:
+
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
 
@@ -149,6 +103,7 @@ def set_deterministic(enabled=True):
             pass
 
     else:
+
         torch.backends.cudnn.deterministic = False
         torch.backends.cudnn.benchmark = True
 
@@ -162,24 +117,25 @@ def set_deterministic(enabled=True):
 # RMSE
 # ============================================================================
 
-def rmse(y_true, y_pred, eps=1e-8):
+def rmse(y_true, y_pred):
     """
     Root Mean Square Error.
 
-    Equivalent to:
+    Equivalent to the original Keras implementation:
 
         sqrt(mean((y_pred - y_true)^2))
-
-    with a very small numerical stability term.
     """
 
     if not torch.is_tensor(y_true):
+
         y_true = torch.as_tensor(
             y_true,
             dtype=torch.float32,
             device=y_pred.device,
         )
+
     else:
+
         y_true = y_true.to(
             dtype=torch.float32,
             device=y_pred.device,
@@ -191,28 +147,26 @@ def rmse(y_true, y_pred, eps=1e-8):
     )
 
     return torch.sqrt(
-        torch.mean((y_pred - y_true) ** 2) + eps
+        torch.mean(
+            (y_pred - y_true) ** 2
+        )
     )
 
 
 # ============================================================================
-# WEIGHT INITIALIZATION
+# KERAS-LIKE WEIGHT INITIALIZATION
 # ============================================================================
 
-def init_forget_gate_bias(lstm_layer, hidden_size):
+def init_forget_gate_bias(
+    lstm_layer,
+    hidden_size,
+):
     """
-    Reproduce Keras LSTM(unit_forget_bias=True).
+    Reproduce the important part of Keras:
 
-    PyTorch LSTM has two bias vectors:
+        LSTM(..., unit_forget_bias=True)
 
-        bias_ih_l0
-        bias_hh_l0
-
-    Keras effectively initializes the forget gate bias to 1.
-
-    PyTorch combines the two bias vectors during computation.
-
-    We therefore put the value 1 in bias_ih and 0 in bias_hh.
+    Keras initializes the forget-gate bias to 1.
     """
 
     with torch.no_grad():
@@ -220,66 +174,91 @@ def init_forget_gate_bias(lstm_layer, hidden_size):
         start = hidden_size
         end = 2 * hidden_size
 
-        lstm_layer.bias_ih_l0[start:end].fill_(1.0)
+        # Input-hidden bias
+        lstm_layer.bias_ih_l0[
+            start:end
+        ].fill_(1.0)
 
-        lstm_layer.bias_hh_l0[start:end].zero_()
+        # Hidden-hidden bias
+        lstm_layer.bias_hh_l0[
+            start:end
+        ].zero_()
 
 
 def init_keras_weights(module):
     """
-    Initialize PyTorch layers as close as possible to Keras defaults.
+    Initialize PyTorch layers approximately like Keras.
 
     Dense:
-        Glorot/Xavier Uniform
+        Glorot/Xavier uniform
         zero bias
 
     RNN:
-        input weights -> Xavier Uniform
-        recurrent weights -> Orthogonal
+        input weights -> Xavier uniform
+        recurrent weights -> orthogonal
         biases -> zero
-
-    LSTM:
-        forget gate bias is handled separately.
     """
 
-    if isinstance(module, (nn.LSTM, nn.GRU, nn.RNN)):
+    if isinstance(
+        module,
+        (nn.LSTM, nn.GRU, nn.RNN),
+    ):
 
         for name, parameter in module.named_parameters():
 
             if "weight_ih" in name:
-                nn.init.xavier_uniform_(parameter)
+
+                nn.init.xavier_uniform_(
+                    parameter
+                )
 
             elif "weight_hh" in name:
-                nn.init.orthogonal_(parameter)
+
+                nn.init.orthogonal_(
+                    parameter
+                )
 
             elif "bias" in name:
-                nn.init.zeros_(parameter)
 
-    elif isinstance(module, nn.Linear):
+                nn.init.zeros_(
+                    parameter
+                )
 
-        nn.init.xavier_uniform_(module.weight)
+    elif isinstance(
+        module,
+        nn.Linear,
+    ):
+
+        nn.init.xavier_uniform_(
+            module.weight
+        )
 
         if module.bias is not None:
-            nn.init.zeros_(module.bias)
+
+            nn.init.zeros_(
+                module.bias
+            )
 
 
 # ============================================================================
-# NETWORK
+# RNN NETWORK
 # ============================================================================
 
 class _RATNet(nn.Module):
     """
-    Dual-output recurrent neural network.
+    Dual-output RNN network.
 
-    Architecture:
+    Equivalent to:
 
-        RNN(64)
+        input
           |
-        Dense(32, ReLU)
+        LSTM/GRU/SimpleRNN(64)
           |
-          +---- latency -> sigmoid
+        Dense(32, relu)
           |
-          +---- PDR     -> sigmoid
+          +---- latency sigmoid
+          |
+          +---- pdr sigmoid
     """
 
     def __init__(
@@ -294,7 +273,12 @@ class _RATNet(nn.Module):
 
         model_type = model_type.lower()
 
-        if model_type not in _RNN_LAYERS:
+        if model_type not in (
+            "lstm",
+            "gru",
+            "rnn",
+        ):
+
             raise ValueError(
                 f"Unknown model type: {model_type}"
             )
@@ -302,7 +286,7 @@ class _RATNet(nn.Module):
         self.model_type = model_type
 
         # ------------------------------------------------------------
-        # RNN layer
+        # RNN
         # ------------------------------------------------------------
 
         if model_type == "lstm":
@@ -323,7 +307,7 @@ class _RATNet(nn.Module):
 
         else:
 
-            # Equivalent to Keras SimpleRNN default tanh activation.
+            # Keras SimpleRNN default activation = tanh
             self.rnn = nn.RNN(
                 input_size=features,
                 hidden_size=hidden_size,
@@ -332,13 +316,17 @@ class _RATNet(nn.Module):
             )
 
         # ------------------------------------------------------------
-        # Dense layers
+        # Dense
         # ------------------------------------------------------------
 
         self.dense = nn.Linear(
             hidden_size,
             dense_size,
         )
+
+        # ------------------------------------------------------------
+        # Outputs
+        # ------------------------------------------------------------
 
         self.latency_head = nn.Linear(
             dense_size,
@@ -351,12 +339,14 @@ class _RATNet(nn.Module):
         )
 
         # ------------------------------------------------------------
-        # Keras-style initialization
+        # Initialization
         # ------------------------------------------------------------
 
-        self.apply(init_keras_weights)
+        self.apply(
+            init_keras_weights
+        )
 
-        # Keras LSTM uses unit_forget_bias=True.
+        # Keras LSTM uses unit_forget_bias=True
         if model_type == "lstm":
 
             init_forget_gate_bias(
@@ -364,31 +354,38 @@ class _RATNet(nn.Module):
                 hidden_size,
             )
 
+    # ========================================================================
+    # FORWARD
+    # ========================================================================
+
     def forward(self, x):
 
-        # x shape:
+        # x:
         #
         # (batch, timesteps, features)
 
         output, _ = self.rnn(x)
 
-        # Keras return_sequences=False
+        # Equivalent to:
         #
-        # We keep only the last timestep.
+        # return_sequences=False
+        #
+        # Keep last timestep.
 
         last_step = output[:, -1, :]
 
         # Dense(32, activation='relu')
+
         hidden = F.relu(
             self.dense(last_step)
         )
 
-        # Dense(1, activation='sigmoid')
+        # latency_ms
         latency = torch.sigmoid(
             self.latency_head(hidden)
         )
 
-        # Dense(1, activation='sigmoid')
+        # pdr
         pdr = torch.sigmoid(
             self.pdr_head(hidden)
         )
@@ -397,12 +394,12 @@ class _RATNet(nn.Module):
 
 
 # ============================================================================
-# CALLBACK BASE CLASS
+# CALLBACK
 # ============================================================================
 
 class Callback:
     """
-    Minimal replacement for keras.callbacks.Callback.
+    Minimal Keras-compatible callback.
     """
 
     def set_model(self, model):
@@ -411,10 +408,18 @@ class Callback:
     def on_train_begin(self, logs=None):
         pass
 
-    def on_epoch_begin(self, epoch, logs=None):
+    def on_epoch_begin(
+        self,
+        epoch,
+        logs=None,
+    ):
         pass
 
-    def on_epoch_end(self, epoch, logs=None):
+    def on_epoch_end(
+        self,
+        epoch,
+        logs=None,
+    ):
         pass
 
     def on_train_end(self, logs=None):
@@ -429,34 +434,39 @@ class EarlyStopping(Callback):
     """
     Keras-compatible EarlyStopping.
 
-    Supports:
+    IMPORTANT:
+    The original TensorFlow code uses:
 
-        monitor
-        patience
-        min_delta
-        restore_best_weights
+        EarlyStopping(patience=2)
 
-    Important:
-        State is reset at every fit() call.
+    Keras default:
+        monitor = "val_loss"
+        min_delta = 0
+        restore_best_weights = False
+
+    We reproduce that behavior here.
     """
 
     def __init__(
         self,
         monitor="val_loss",
-        patience=5,
-        min_delta=1e-4,
-        restore_best_weights=True,
+        patience=2,
+        min_delta=0.0,
+        restore_best_weights=False,
     ):
 
         self.monitor = monitor
         self.patience = patience
         self.min_delta = min_delta
-        self.restore_best_weights = restore_best_weights
+        self.restore_best_weights = (
+            restore_best_weights
+        )
 
         self.best = np.inf
         self.wait = 0
         self.best_weights = None
         self.stopped = False
+
         self.model = None
 
     def set_model(self, model):
@@ -465,34 +475,47 @@ class EarlyStopping(Callback):
 
     def on_train_begin(self, logs=None):
 
-        # IMPORTANT:
-        # Reset every fit() call.
+        # Reset state at every fit() call.
 
         self.best = np.inf
         self.wait = 0
         self.best_weights = None
         self.stopped = False
 
-    def on_epoch_end(self, epoch, logs=None):
+    def on_epoch_end(
+        self,
+        epoch,
+        logs=None,
+    ):
 
         logs = logs or {}
 
-        current = logs.get(self.monitor)
+        current = logs.get(
+            self.monitor
+        )
 
-        # If the monitored metric doesn't exist,
-        # fallback to total loss.
+        # If validation loss doesn't exist,
+        # use training loss as fallback.
 
         if current is None:
 
-            current = logs.get("loss")
+            current = logs.get(
+                "loss"
+            )
 
-            if current is None:
-                return
+        if current is None:
+            return
 
+        # ------------------------------------------------------------
         # Improvement
-        if (self.best - current) > self.min_delta:
+        # ------------------------------------------------------------
+
+        if current < (
+            self.best - self.min_delta
+        ):
 
             self.best = current
+
             self.wait = 0
 
             if (
@@ -500,9 +523,15 @@ class EarlyStopping(Callback):
                 and self.model is not None
             ):
 
-                self.best_weights = copy.deepcopy(
-                    self.model.net.state_dict()
+                self.best_weights = (
+                    copy.deepcopy(
+                        self.model.net.state_dict()
+                    )
                 )
+
+        # ------------------------------------------------------------
+        # No improvement
+        # ------------------------------------------------------------
 
         else:
 
@@ -523,8 +552,11 @@ class EarlyStopping(Callback):
 
                 print(
                     f"\n[EarlyStopping] "
-                    f"Arrêt précoce à l'époque {epoch + 1}. "
-                    f"Meilleur {self.monitor}: {self.best:.4f}"
+                    f"Arrêt précoce à l'époque "
+                    f"{epoch + 1}. "
+                    f"Meilleur "
+                    f"{self.monitor}: "
+                    f"{self.best:.6f}"
                 )
 
 
@@ -533,15 +565,15 @@ class EarlyStopping(Callback):
 # ============================================================================
 
 class History:
-    """
-    Minimal replacement for keras.callbacks.History.
-    """
 
     def __init__(self):
 
         self.history = {}
 
-    def _append(self, metrics):
+    def _append(
+        self,
+        metrics,
+    ):
 
         for key, value in metrics.items():
 
@@ -557,7 +589,7 @@ class History:
 
 class _OptimizerProxy:
     """
-    Small compatibility wrapper exposing:
+    Compatibility wrapper exposing:
 
         optimizer.learning_rate
         optimizer.clipnorm
@@ -570,8 +602,14 @@ class _OptimizerProxy:
         clipnorm=None,
     ):
 
-        self.torch_optimizer = torch_optimizer
-        self._learning_rate = learning_rate
+        self.torch_optimizer = (
+            torch_optimizer
+        )
+
+        self._learning_rate = (
+            learning_rate
+        )
+
         self.clipnorm = clipnorm
 
     @property
@@ -580,19 +618,23 @@ class _OptimizerProxy:
         return self._learning_rate
 
     @learning_rate.setter
-    def learning_rate(self, new_lr):
+    def learning_rate(
+        self,
+        new_lr,
+    ):
 
-        self._learning_rate = new_lr
+        self._learning_rate = (
+            new_lr
+        )
 
-        for param_group in self.torch_optimizer.param_groups:
+        for param_group in (
+            self.torch_optimizer.param_groups
+        ):
 
             param_group["lr"] = new_lr
 
 
 class _PendingOptimizerSpec:
-    """
-    Optimizer configuration waiting for compile().
-    """
 
     def __init__(
         self,
@@ -600,7 +642,10 @@ class _PendingOptimizerSpec:
         clipnorm=None,
     ):
 
-        self.learning_rate = learning_rate
+        self.learning_rate = (
+            learning_rate
+        )
+
         self.clipnorm = clipnorm
 
 
@@ -608,9 +653,6 @@ def Adam(
     learning_rate=0.001,
     clipnorm=None,
 ):
-    """
-    Keras-compatible Adam constructor.
-    """
 
     return _PendingOptimizerSpec(
         learning_rate,
@@ -619,23 +661,10 @@ def Adam(
 
 
 # ============================================================================
-# KERAS COMPATIBLE MODEL
+# KERAS-COMPATIBLE MODEL
 # ============================================================================
 
 class KerasCompatModel:
-    """
-    PyTorch model exposing a Keras-like API.
-
-    Supported:
-
-        fit()
-        predict()
-        evaluate()
-        save()
-        get_weights()
-        set_weights()
-        compile()
-    """
 
     def __init__(
         self,
@@ -646,14 +675,16 @@ class KerasCompatModel:
         dense_size=32,
     ):
 
-        self.model_type = model_type.lower()
+        self.model_type = (
+            model_type.lower()
+        )
 
         self.timesteps = timesteps
 
         self.features = features
 
         # ------------------------------------------------------------
-        # Build network
+        # Network
         # ------------------------------------------------------------
 
         self.net = _RATNet(
@@ -663,7 +694,14 @@ class KerasCompatModel:
             dense_size,
         ).to(DEVICE)
 
-        # Same weights as original Keras model.
+        # ------------------------------------------------------------
+        # Loss weights
+        #
+        # Same as TensorFlow:
+        #
+        # latency = 1.0
+        # pdr     = 1.5
+        # ------------------------------------------------------------
 
         self.loss_weights = {
             "latency_ms": 1.0,
@@ -671,20 +709,22 @@ class KerasCompatModel:
         }
 
         # ------------------------------------------------------------
-        # Default Adam
+        # Default optimizer
         # ------------------------------------------------------------
 
-        learning_rate = 0.001
-
-        torch_optimizer = torch.optim.Adam(
-            self.net.parameters(),
-            lr=learning_rate,
-            eps=_ADAM_EPS,
+        torch_optimizer = (
+            torch.optim.Adam(
+                self.net.parameters(),
+                lr=0.001,
+                eps=_ADAM_EPS,
+            )
         )
 
-        self.optimizer = _OptimizerProxy(
-            torch_optimizer,
-            learning_rate,
+        self.optimizer = (
+            _OptimizerProxy(
+                torch_optimizer,
+                0.001,
+            )
         )
 
     # ========================================================================
@@ -699,7 +739,7 @@ class KerasCompatModel:
         metrics=None,
     ):
 
-        if loss_weights:
+        if loss_weights is not None:
 
             self.loss_weights = dict(
                 loss_weights
@@ -712,16 +752,20 @@ class KerasCompatModel:
                 _PendingOptimizerSpec,
             ):
 
-                torch_optimizer = torch.optim.Adam(
-                    self.net.parameters(),
-                    lr=optimizer.learning_rate,
-                    eps=_ADAM_EPS,
+                torch_optimizer = (
+                    torch.optim.Adam(
+                        self.net.parameters(),
+                        lr=optimizer.learning_rate,
+                        eps=_ADAM_EPS,
+                    )
                 )
 
-                self.optimizer = _OptimizerProxy(
-                    torch_optimizer,
-                    optimizer.learning_rate,
-                    optimizer.clipnorm,
+                self.optimizer = (
+                    _OptimizerProxy(
+                        torch_optimizer,
+                        optimizer.learning_rate,
+                        optimizer.clipnorm,
+                    )
                 )
 
             elif isinstance(
@@ -729,7 +773,9 @@ class KerasCompatModel:
                 _OptimizerProxy,
             ):
 
-                self.optimizer = optimizer
+                self.optimizer = (
+                    optimizer
+                )
 
     # ========================================================================
     # WEIGHTS
@@ -741,9 +787,14 @@ class KerasCompatModel:
             self.net.state_dict()
         )
 
-    def set_weights(self, weights):
+    def set_weights(
+        self,
+        weights,
+    ):
 
-        self.net.load_state_dict(weights)
+        self.net.load_state_dict(
+            weights
+        )
 
     # ========================================================================
     # NUMPY -> TORCH
@@ -757,7 +808,6 @@ class KerasCompatModel:
             return x.to(
                 device=DEVICE,
                 dtype=torch.float32,
-                non_blocking=True,
             )
 
         return torch.as_tensor(
@@ -777,21 +827,37 @@ class KerasCompatModel:
         y_pdr_t,
     ):
 
-        pred_lat, pred_pdr = self.net(x_t)
+        pred_lat, pred_pdr = (
+            self.net(x_t)
+        )
 
-        # MSE latency
+        # ------------------------------------------------------------
+        # Latency MSE
+        # ------------------------------------------------------------
+
         loss_lat = F.mse_loss(
             pred_lat.squeeze(-1),
             y_lat_t,
         )
 
-        # MSE PDR
+        # ------------------------------------------------------------
+        # PDR MSE
+        # ------------------------------------------------------------
+
         loss_pdr = F.mse_loss(
             pred_pdr.squeeze(-1),
             y_pdr_t,
         )
 
+        # ------------------------------------------------------------
         # Weighted total loss
+        #
+        # TensorFlow:
+        #
+        # latency: 1.0
+        # pdr:     1.5
+        # ------------------------------------------------------------
+
         total = (
             self.loss_weights.get(
                 "latency_ms",
@@ -826,7 +892,9 @@ class KerasCompatModel:
 
         with torch.no_grad():
 
-            xb = self._to_tensor(X)
+            xb = self._to_tensor(
+                X
+            )
 
             yb_lat = self._to_tensor(
                 y_dict["latency_ms"]
@@ -836,36 +904,38 @@ class KerasCompatModel:
                 y_dict["pdr"]
             )
 
-            total, loss_lat, loss_pdr = (
-                self._forward_loss(
-                    xb,
-                    yb_lat,
-                    yb_pdr,
-                )
+            (
+                total,
+                loss_lat,
+                loss_pdr,
+            ) = self._forward_loss(
+                xb,
+                yb_lat,
+                yb_pdr,
             )
 
             lat_rmse = float(
-                np.sqrt(
-                    max(
-                        loss_lat.item(),
-                        0.0,
+                torch.sqrt(
+                    torch.clamp(
+                        loss_lat,
+                        min=0.0,
                     )
-                )
+                ).item()
             )
 
             pdr_rmse = float(
-                np.sqrt(
-                    max(
-                        loss_pdr.item(),
-                        0.0,
+                torch.sqrt(
+                    torch.clamp(
+                        loss_pdr,
+                        min=0.0,
                     )
-                )
+                ).item()
             )
 
         return [
-            total.item(),
-            loss_lat.item(),
-            loss_pdr.item(),
+            float(total.item()),
+            float(loss_lat.item()),
+            float(loss_pdr.item()),
             lat_rmse,
             pdr_rmse,
         ]
@@ -907,25 +977,16 @@ class KerasCompatModel:
         if n == 0:
 
             return [
-                np.empty((0, 1)),
-                np.empty((0, 1)),
+                np.empty(
+                    (0, 1),
+                    dtype=np.float32,
+                ),
+                np.empty(
+                    (0, 1),
+                    dtype=np.float32,
+                ),
             ]
 
-        # Small dataset
-        if n <= batch_size:
-
-            with torch.no_grad():
-
-                xb = self._to_tensor(X_arr)
-
-                pred_lat, pred_pdr = self.net(xb)
-
-                return [
-                    pred_lat.cpu().numpy(),
-                    pred_pdr.cpu().numpy(),
-                ]
-
-        # Large dataset
         lat_preds = []
         pdr_preds = []
 
@@ -946,14 +1007,16 @@ class KerasCompatModel:
                     X_arr[start:end]
                 )
 
-                plat, ppdr = self.net(xb)
+                pred_lat, pred_pdr = (
+                    self.net(xb)
+                )
 
                 lat_preds.append(
-                    plat.cpu().numpy()
+                    pred_lat.cpu().numpy()
                 )
 
                 pdr_preds.append(
-                    ppdr.cpu().numpy()
+                    pred_pdr.cpu().numpy()
                 )
 
         return [
@@ -991,7 +1054,9 @@ class KerasCompatModel:
 
         for callback in callbacks:
 
-            callback.set_model(self)
+            callback.set_model(
+                self
+            )
 
         # ------------------------------------------------------------
         # Data source
@@ -1009,10 +1074,14 @@ class KerasCompatModel:
 
             y_dict = {
                 key: np.asarray(value)
-                for key, value in x.y_data_dict.items()
+                for key, value in (
+                    x.y_data_dict.items()
+                )
             }
 
-            step_batch_size = x.batch_size
+            step_batch_size = (
+                x.batch_size
+            )
 
         else:
 
@@ -1020,36 +1089,46 @@ class KerasCompatModel:
 
             y_dict = {
                 key: np.asarray(value)
-                for key, value in y.items()
+                for key, value in (
+                    y.items()
+                )
             }
 
-            step_batch_size = batch_size
-
-        n = len(X_arr)
+            step_batch_size = (
+                batch_size
+            )
 
         # ------------------------------------------------------------
-        # Validation data
+        # Validation
         # ------------------------------------------------------------
 
         if validation_data is not None:
 
-            X_val, y_val_dict = validation_data
+            X_val, y_val_dict = (
+                validation_data
+            )
 
-            X_val = np.asarray(X_val)
+            X_val = np.asarray(
+                X_val
+            )
 
             y_val_dict = {
                 key: np.asarray(value)
-                for key, value in y_val_dict.items()
+                for key, value in (
+                    y_val_dict.items()
+                )
             }
 
             X_tr = X_arr
+
             y_tr_dict = y_dict
 
         elif (
             validation_split
             and validation_split > 0
-            and n > 0
         ):
+
+            n = len(X_arr)
 
             n_val = int(
                 round(
@@ -1062,25 +1141,40 @@ class KerasCompatModel:
                 n,
             )
 
-            X_tr = X_arr[:n - n_val]
-            X_val = X_arr[n - n_val:]
+            X_tr = X_arr[
+                :n - n_val
+            ]
+
+            X_val = X_arr[
+                n - n_val:
+            ]
 
             y_tr_dict = {
-                key: value[:n - n_val]
-                for key, value in y_dict.items()
+                key: value[
+                    :n - n_val
+                ]
+                for key, value in (
+                    y_dict.items()
+                )
             }
 
             y_val_dict = {
-                key: value[n - n_val:]
-                for key, value in y_dict.items()
+                key: value[
+                    n - n_val:
+                ]
+                for key, value in (
+                    y_dict.items()
+                )
             }
 
         else:
 
             X_tr = X_arr
+
             y_tr_dict = y_dict
 
             X_val = None
+
             y_val_dict = None
 
         # ------------------------------------------------------------
@@ -1090,7 +1184,7 @@ class KerasCompatModel:
         history = History()
 
         # ------------------------------------------------------------
-        # Callback initialization
+        # Callback begin
         # ------------------------------------------------------------
 
         for callback in callbacks:
@@ -1110,7 +1204,8 @@ class KerasCompatModel:
 
         total_batches = int(
             np.ceil(
-                n_tr / step_batch_size
+                n_tr
+                / step_batch_size
             )
         )
 
@@ -1118,7 +1213,9 @@ class KerasCompatModel:
         # Epoch loop
         # ------------------------------------------------------------
 
-        for epoch in range(epochs):
+        for epoch in range(
+            epochs
+        ):
 
             for callback in callbacks:
 
@@ -1129,7 +1226,9 @@ class KerasCompatModel:
             self.net.train()
 
             sum_loss_samples = 0.0
+
             sum_lat_samples = 0.0
+
             sum_pdr_samples = 0.0
 
             total_samples = 0
@@ -1143,7 +1242,8 @@ class KerasCompatModel:
             if verbose:
 
                 print(
-                    f"Epoch {epoch + 1}/{epochs}"
+                    f"Epoch "
+                    f"{epoch + 1}/{epochs}"
                 )
 
                 pbar = tqdm(
@@ -1178,7 +1278,8 @@ class KerasCompatModel:
             for start in pbar:
 
                 end = min(
-                    start + step_batch_size,
+                    start
+                    + step_batch_size,
                     n_tr,
                 )
 
@@ -1203,7 +1304,7 @@ class KerasCompatModel:
                 )
 
                 # ----------------------------------------------------
-                # Gradient reset
+                # Reset gradients
                 # ----------------------------------------------------
 
                 self.optimizer.torch_optimizer.zero_grad(
@@ -1231,10 +1332,13 @@ class KerasCompatModel:
                 total.backward()
 
                 # ----------------------------------------------------
-                # Gradient clipping
+                # Optional gradient clipping
                 # ----------------------------------------------------
 
-                if self.optimizer.clipnorm:
+                if (
+                    self.optimizer.clipnorm
+                    is not None
+                ):
 
                     torch.nn.utils.clip_grad_norm_(
                         self.net.parameters(),
@@ -1242,13 +1346,13 @@ class KerasCompatModel:
                     )
 
                 # ----------------------------------------------------
-                # Optimizer update
+                # Optimizer step
                 # ----------------------------------------------------
 
                 self.optimizer.torch_optimizer.step()
 
                 # ----------------------------------------------------
-                # Sample-weighted metrics
+                # Accumulate metrics
                 # ----------------------------------------------------
 
                 sum_loss_samples += (
@@ -1273,54 +1377,57 @@ class KerasCompatModel:
                 n_batches += 1
 
                 # ----------------------------------------------------
-                # Progress display
+                # Progress
                 # ----------------------------------------------------
 
                 if verbose:
 
                     curr_loss = (
                         sum_loss_samples
-                        / total_samples
+                        / max(
+                            total_samples,
+                            1,
+                        )
                     )
 
                     curr_lat = (
                         sum_lat_samples
-                        / total_samples
+                        / max(
+                            total_samples,
+                            1,
+                        )
                     )
 
                     curr_pdr = (
                         sum_pdr_samples
-                        / total_samples
+                        / max(
+                            total_samples,
+                            1,
+                        )
                     )
 
                     pbar.set_postfix(
                         {
-                            "loss": (
-                                f"{curr_loss:.4f}"
-                            ),
-                            "lat_loss": (
-                                f"{curr_lat:.4f}"
-                            ),
-                            "pdr_loss": (
-                                f"{curr_pdr:.4f}"
-                            ),
-                            "lat_rmse": (
-                                f"{np.sqrt(max(curr_lat, 0)):.4f}"
-                            ),
-                            "pdr_rmse": (
-                                f"{np.sqrt(max(curr_pdr, 0)):.4f}"
-                            ),
+                            "loss":
+                                f"{curr_loss:.4f}",
+
+                            "lat_loss":
+                                f"{curr_lat:.4f}",
+
+                            "pdr_loss":
+                                f"{curr_pdr:.4f}",
+
+                            "lat_rmse":
+                                f"{np.sqrt(max(curr_lat, 0.0)):.4f}",
+
+                            "pdr_rmse":
+                                f"{np.sqrt(max(curr_pdr, 0.0)):.4f}",
                         }
                     )
 
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
             # Epoch metrics
-            # ------------------------------------------------------------
-
-            elapsed = (
-                time.time()
-                - start_time
-            )
+            # --------------------------------------------------------
 
             safe_total = max(
                 total_samples,
@@ -1343,7 +1450,9 @@ class KerasCompatModel:
             )
 
             logs = {
-                "loss": train_loss,
+
+                "loss":
+                    train_loss,
 
                 "latency_ms_loss":
                     train_lat_loss,
@@ -1372,9 +1481,9 @@ class KerasCompatModel:
                     ),
             }
 
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
             # Validation
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
 
             if (
                 X_val is not None
@@ -1394,6 +1503,7 @@ class KerasCompatModel:
 
                 logs.update(
                     {
+
                         "val_loss":
                             val_total,
 
@@ -1411,17 +1521,24 @@ class KerasCompatModel:
                     }
                 )
 
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
             # Save history
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
 
-            history._append(logs)
+            history._append(
+                logs
+            )
 
-            # ------------------------------------------------------------
-            # Display epoch summary
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
+            # Epoch display
+            # --------------------------------------------------------
 
             if verbose:
+
+                elapsed = (
+                    time.time()
+                    - start_time
+                )
 
                 ms_per_step = (
                     elapsed
@@ -1436,9 +1553,12 @@ class KerasCompatModel:
                     f"{n_batches}/{n_batches} "
                     f"- {elapsed:.0f}s "
                     f"{ms_per_step:.0f}ms/step "
-                    f"- loss: {train_loss:.4f} "
-                    f"- latency_ms_loss: {train_lat_loss:.4f} "
-                    f"- pdr_loss: {train_pdr_loss:.4f} "
+                    f"- loss: "
+                    f"{train_loss:.4f} "
+                    f"- latency_ms_loss: "
+                    f"{train_lat_loss:.4f} "
+                    f"- pdr_loss: "
+                    f"{train_pdr_loss:.4f} "
                     f"- latency_ms_rmse: "
                     f"{logs['latency_ms_rmse']:.4f} "
                     f"- pdr_rmse: "
@@ -1464,11 +1584,13 @@ class KerasCompatModel:
                         f"{logs['val_pdr_rmse']:.4f}"
                     )
 
-                print(summary)
+                print(
+                    summary
+                )
 
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
             # Callbacks
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
 
             for callback in callbacks:
 
@@ -1477,9 +1599,9 @@ class KerasCompatModel:
                     logs,
                 )
 
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
             # Early stopping
-            # ------------------------------------------------------------
+            # --------------------------------------------------------
 
             if any(
                 getattr(
@@ -1493,7 +1615,7 @@ class KerasCompatModel:
                 break
 
         # ------------------------------------------------------------
-        # End training
+        # Training end
         # ------------------------------------------------------------
 
         for callback in callbacks:
@@ -1506,19 +1628,19 @@ class KerasCompatModel:
     # SAVE
     # ========================================================================
 
-    def save(self, path):
-
-        # Ensure parent directory exists.
+    def save(
+        self,
+        path,
+    ):
 
         parent = os.path.dirname(
             os.path.abspath(path)
         )
 
-        if parent:
-            os.makedirs(
-                parent,
-                exist_ok=True,
-            )
+        os.makedirs(
+            parent,
+            exist_ok=True,
+        )
 
         torch.save(
             {
@@ -1547,13 +1669,7 @@ def load_model(
     custom_objects=None,
 ):
     """
-    Load a PyTorch model saved by KerasCompatModel.save().
-
-    custom_objects is accepted intentionally so that existing code such as:
-
-        load_model(path, custom_objects={'rmse': rmse})
-
-    continues to work.
+    Load a PyTorch model saved with model.save().
     """
 
     checkpoint = torch.load(
@@ -1572,7 +1688,9 @@ def load_model(
         checkpoint["state_dict"]
     )
 
-    model.net.to(DEVICE)
+    model.net.to(
+        DEVICE
+    )
 
     return model
 
@@ -1589,14 +1707,43 @@ def build_model(
     """
     Build a new model.
 
-    The signature is intentionally identical to the original Keras code.
+    Same signature as the original TensorFlow implementation.
     """
 
-    return KerasCompatModel(
+    model = KerasCompatModel(
         model_type,
         timesteps,
         features,
     )
+
+    # Equivalent to the original:
+
+    # model.compile(
+    #     Adam(learning_rate=0.001),
+    #     loss={'latency_ms': 'mse', 'pdr': 'mse'},
+    #     loss_weights={'latency_ms': 1.0, 'pdr': 1.5},
+    #     metrics={'latency_ms': [rmse], 'pdr': [rmse]}
+    # )
+
+    model.compile(
+        Adam(
+            learning_rate=0.001
+        ),
+        loss={
+            "latency_ms": "mse",
+            "pdr": "mse",
+        },
+        loss_weights={
+            "latency_ms": 1.0,
+            "pdr": 1.5,
+        },
+        metrics={
+            "latency_ms": [rmse],
+            "pdr": [rmse],
+        },
+    )
+
+    return model
 
 
 # ============================================================================
@@ -1604,14 +1751,6 @@ def build_model(
 # ============================================================================
 
 class DataStreamGenerator:
-    """
-    Batch generator compatible with the usage of the original
-    Keras Sequence.
-
-    No shuffling is performed.
-
-    The order of the samples is therefore preserved.
-    """
 
     def __init__(
         self,
@@ -1622,9 +1761,13 @@ class DataStreamGenerator:
 
         self.X_data = X_data
 
-        self.y_data_dict = y_data_dict
+        self.y_data_dict = (
+            y_data_dict
+        )
 
-        self.batch_size = batch_size
+        self.batch_size = (
+            batch_size
+        )
 
     def __len__(self):
 
@@ -1635,10 +1778,14 @@ class DataStreamGenerator:
             )
         )
 
-    def __getitem__(self, idx):
+    def __getitem__(
+        self,
+        idx,
+    ):
 
         start = (
-            idx * self.batch_size
+            idx
+            * self.batch_size
         )
 
         end = (
@@ -1647,7 +1794,9 @@ class DataStreamGenerator:
         )
 
         batch_x = (
-            self.X_data[start:end]
+            self.X_data[
+                start:end
+            ]
         )
 
         batch_y_latency = (
@@ -1663,7 +1812,9 @@ class DataStreamGenerator:
         )
 
         return (
-            np.asarray(batch_x),
+            np.asarray(
+                batch_x
+            ),
             {
                 "latency_ms":
                     np.asarray(
@@ -1694,10 +1845,12 @@ def incremental_train(
         "Retraining with new data..."
     )
 
-    generator = DataStreamGenerator(
-        new_X,
-        new_y,
-        batch_size=batch_size,
+    generator = (
+        DataStreamGenerator(
+            new_X,
+            new_y,
+            batch_size=batch_size,
+        )
     )
 
     model.fit(
@@ -1706,7 +1859,8 @@ def incremental_train(
         verbose=1,
         callbacks=[
             EarlyStopping(
-                patience=2
+                patience=2,
+                restore_best_weights=False,
             )
         ],
     )
@@ -1722,23 +1876,28 @@ def generate_new_measurement(
     index,
 ):
 
-    if index >= len(x_new_data):
+    if index >= len(
+        x_new_data
+    ):
 
         raise IndexError(
             "No more new measurements "
             "available in dataset."
         )
 
-    x_new = x_new_data[index]
+    x_new = (
+        x_new_data[index]
+    )
 
-    y_new = y_new_data[index]
+    y_new = (
+        y_new_data[index]
+    )
 
     return (
         x_new.reshape(
             1,
             *x_new.shape,
         ),
-
         y_new.reshape(
             1,
             *y_new.shape,
@@ -1771,8 +1930,10 @@ def predict_and_retrain(
             )
         )
 
-        prediction = model.predict(
-            new_x
+        prediction = (
+            model.predict(
+                new_x
+            )
         )
 
         pred_latency = (
@@ -1802,8 +1963,9 @@ def predict_and_retrain(
         )
 
         print(
-            f"Retraining model with new "
-            f"data at step {step + 1}..."
+            f"Retraining model with "
+            f"new data at step "
+            f"{step + 1}..."
         )
 
         incremental_train(
@@ -1853,7 +2015,9 @@ def _process_batch(
         preds[1].flatten()
     )
 
+    # ------------------------------------------------------------
     # GPS inverse transform
+    # ------------------------------------------------------------
 
     lat_lons = (
         gps_scaler.inverse_transform(
@@ -1861,12 +2025,16 @@ def _process_batch(
         )
     )
 
-    # Latency prediction
+    # ------------------------------------------------------------
+    # Latency
+    # ------------------------------------------------------------
 
-    pred_latencies_norm = np.clip(
-        pred_latencies_norm,
-        0.0,
-        1.0,
+    pred_latencies_norm = (
+        np.clip(
+            pred_latencies_norm,
+            0.0,
+            1.0,
+        )
     )
 
     pred_latencies = (
@@ -1878,15 +2046,21 @@ def _process_batch(
         ).flatten()
     )
 
-    # PDR prediction
+    # ------------------------------------------------------------
+    # PDR
+    # ------------------------------------------------------------
 
-    pred_pdrs = np.clip(
-        pred_pdrs_norm,
-        0.0,
-        1.0,
+    pred_pdrs = (
+        np.clip(
+            pred_pdrs_norm,
+            0.0,
+            1.0,
+        )
     )
 
+    # ------------------------------------------------------------
     # Actual values
+    # ------------------------------------------------------------
 
     y_arr = np.asarray(
         y_new
@@ -1901,13 +2075,17 @@ def _process_batch(
         ).flatten()
     )
 
-    actual_pdrs = np.clip(
-        y_arr[:, 1],
-        0.0,
-        1.0,
+    actual_pdrs = (
+        np.clip(
+            y_arr[:, 1],
+            0.0,
+            1.0,
+        )
     )
 
+    # ------------------------------------------------------------
     # Errors
+    # ------------------------------------------------------------
 
     mae_lats = np.abs(
         pred_latencies
@@ -1937,7 +2115,9 @@ def _process_batch(
         )
     )
 
-    # CSV entries
+    # ------------------------------------------------------------
+    # CSV
+    # ------------------------------------------------------------
 
     entries = []
 
@@ -1981,14 +2161,18 @@ def automatic_train(
     # Scalers
     # ------------------------------------------------------------
 
-    gps_scaler = create_gps_scaler()
+    gps_scaler = (
+        create_gps_scaler()
+    )
 
     latency_scaler = (
-        create_latency_scaler(rat)
+        create_latency_scaler(
+            rat
+        )
     )
 
     # ------------------------------------------------------------
-    # Initialize log file
+    # Log file
     # ------------------------------------------------------------
 
     with open(
@@ -2024,27 +2208,37 @@ def automatic_train(
     )
 
     X_val = (
-        X_new_data[:validation_split]
+        X_new_data[
+            :validation_split
+        ]
     )
 
     y_val = (
-        y_new_data[:validation_split]
+        y_new_data[
+            :validation_split
+        ]
     )
 
     X_new_data = (
-        X_new_data[validation_split:]
+        X_new_data[
+            validation_split:
+        ]
     )
 
     y_new_data = (
-        y_new_data[validation_split:]
+        y_new_data[
+            validation_split:
+        ]
     )
 
     # ------------------------------------------------------------
-    # Streaming processing
+    # Streaming
     # ------------------------------------------------------------
 
     for i in tqdm(
-        range(len(X_new_data)),
+        range(
+            len(X_new_data)
+        ),
         desc="Processing new data",
         unit="seq",
     ):
@@ -2058,12 +2252,14 @@ def automatic_train(
         )
 
         # --------------------------------------------------------
-        # Retraining trigger
+        # Retrain every N samples
         # --------------------------------------------------------
 
         if len(x_new) >= N:
 
+            # ----------------------------------------------------
             # Prediction before retraining
+            # ----------------------------------------------------
 
             log_entries.extend(
                 _process_batch(
@@ -2075,7 +2271,9 @@ def automatic_train(
                 )
             )
 
-            # Targets
+            # ----------------------------------------------------
+            # Training targets
+            # ----------------------------------------------------
 
             y_new_dict = {
                 "latency_ms":
@@ -2102,7 +2300,7 @@ def automatic_train(
             }
 
             # ----------------------------------------------------
-            # Incremental training
+            # Generator
             # ----------------------------------------------------
 
             generator = (
@@ -2113,13 +2311,23 @@ def automatic_train(
                 )
             )
 
+            # ----------------------------------------------------
+            # Incremental training
+            #
+            # Same as TensorFlow:
+            #
+            # epochs=1
+            # EarlyStopping(patience=2)
+            # ----------------------------------------------------
+
             model.fit(
                 generator,
                 epochs=1,
                 verbose=1,
                 callbacks=[
                     EarlyStopping(
-                        patience=5
+                        patience=2,
+                        restore_best_weights=False,
                     )
                 ],
                 validation_data=(
@@ -2129,7 +2337,7 @@ def automatic_train(
             )
 
             # ----------------------------------------------------
-            # Reset buffers
+            # Clear buffer
             # ----------------------------------------------------
 
             x_new = []
@@ -2145,10 +2353,13 @@ def automatic_train(
                 "a",
             ) as f:
 
-                for entry in log_entries:
+                for entry in (
+                    log_entries
+                ):
 
                     f.write(
-                        entry + "\n"
+                        entry
+                        + "\n"
                     )
 
             log_entries = []
@@ -2174,21 +2385,29 @@ def automatic_train(
             "a",
         ) as f:
 
-            for entry in log_entries:
+            for entry in (
+                log_entries
+            ):
 
                 f.write(
-                    entry + "\n"
+                    entry
+                    + "\n"
                 )
 
         log_entries = []
 
     # ------------------------------------------------------------
-    # Save retrained model
+    # Save model
     # ------------------------------------------------------------
 
     save_path = os.path.join(
         MODEL_DIR,
-        f"retrained_{model_type}_{rat}_{int(time.time())}.pth",
+        (
+            f"retrained_"
+            f"{model_type}_"
+            f"{rat}_"
+            f"{int(time.time())}.pth"
+        ),
     )
 
     model.save(
