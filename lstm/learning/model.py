@@ -187,58 +187,122 @@ def init_forget_gate_bias(
 
 def init_keras_weights(module):
     """
-    Initialize PyTorch layers approximately like Keras.
+    Initialize PyTorch RNN layers to match Keras initialization
+    as closely as possible.
 
-    Dense:
-        Glorot/Xavier uniform
-        zero bias
+    Keras:
+        kernel_initializer   = glorot_uniform
+        recurrent_initializer = orthogonal
+        bias_initializer     = zeros
 
-    RNN:
-        input weights -> Xavier uniform
-        recurrent weights -> orthogonal
-        biases -> zero
+    For LSTM/GRU, PyTorch stores the gate matrices concatenated
+    along dimension 0. Keras initializes each gate separately,
+    so we must initialize each gate block independently.
     """
 
-    if isinstance(
-        module,
-        (nn.LSTM, nn.GRU, nn.RNN),
-    ):
+    if isinstance(module, nn.LSTM):
+        with torch.no_grad():
 
-        for name, parameter in module.named_parameters():
+            # ------------------------------------------------------------
+            # LSTM input weights
+            # ------------------------------------------------------------
+            # PyTorch shape:
+            #     (4 * hidden_size, input_size)
+            #
+            # Keras initializes each gate independently:
+            #     (hidden_size, input_size)
+            # ------------------------------------------------------------
+            for name, parameter in module.named_parameters():
 
-            if "weight_ih" in name:
+                if "weight_ih" in name:
+                    hidden_size = parameter.shape[0] // 4
 
-                nn.init.xavier_uniform_(
-                    parameter
-                )
+                    for gate in range(4):
+                        start = gate * hidden_size
+                        end = (gate + 1) * hidden_size
 
-            elif "weight_hh" in name:
+                        nn.init.xavier_uniform_(
+                            parameter[start:end]
+                        )
 
-                nn.init.orthogonal_(
-                    parameter
-                )
+                # --------------------------------------------------------
+                # LSTM recurrent weights
+                # --------------------------------------------------------
+                # PyTorch shape:
+                #     (4 * hidden_size, hidden_size)
+                #
+                # Keras initializes each gate with its own orthogonal
+                # matrix of shape:
+                #     (hidden_size, hidden_size)
+                # --------------------------------------------------------
+                elif "weight_hh" in name:
+                    hidden_size = parameter.shape[0] // 4
 
-            elif "bias" in name:
+                    for gate in range(4):
+                        start = gate * hidden_size
+                        end = (gate + 1) * hidden_size
 
-                nn.init.zeros_(
-                    parameter
-                )
+                        nn.init.orthogonal_(
+                            parameter[start:end]
+                        )
 
-    elif isinstance(
-        module,
-        nn.Linear,
-    ):
+                # --------------------------------------------------------
+                # Biases
+                # --------------------------------------------------------
+                elif "bias" in name:
+                    nn.init.zeros_(parameter)
 
-        nn.init.xavier_uniform_(
-            module.weight
-        )
+    elif isinstance(module, nn.GRU):
+        with torch.no_grad():
+
+            # GRU has 3 gates
+            for name, parameter in module.named_parameters():
+
+                if "weight_ih" in name:
+                    hidden_size = parameter.shape[0] // 3
+
+                    for gate in range(3):
+                        start = gate * hidden_size
+                        end = (gate + 1) * hidden_size
+
+                        nn.init.xavier_uniform_(
+                            parameter[start:end]
+                        )
+
+                elif "weight_hh" in name:
+                    hidden_size = parameter.shape[0] // 3
+
+                    for gate in range(3):
+                        start = gate * hidden_size
+                        end = (gate + 1) * hidden_size
+
+                        nn.init.orthogonal_(
+                            parameter[start:end]
+                        )
+
+                elif "bias" in name:
+                    nn.init.zeros_(parameter)
+
+    elif isinstance(module, nn.RNN):
+        with torch.no_grad():
+
+            # SimpleRNN has only one recurrent matrix
+            for name, parameter in module.named_parameters():
+
+                if "weight_ih" in name:
+                    nn.init.xavier_uniform_(parameter)
+
+                elif "weight_hh" in name:
+                    nn.init.orthogonal_(parameter)
+
+                elif "bias" in name:
+                    nn.init.zeros_(parameter)
+
+    elif isinstance(module, nn.Linear):
+        nn.init.xavier_uniform_(module.weight)
 
         if module.bias is not None:
-
-            nn.init.zeros_(
-                module.bias
-            )
-
+            nn.init.zeros_(module.bias)
 
 # ============================================================================
 # RNN NETWORK
@@ -1225,6 +1289,25 @@ class KerasCompatModel:
 
             self.net.train()
 
+            # ----------------------------------------------------
+            # Shuffle training data
+            #
+            # Keras model.fit() on raw arrays shuffles the
+            # training indices at the start of every epoch by
+            # default (shuffle=True). The validation split was
+            # already taken from the tail BEFORE shuffling, so
+            # only X_tr / y_tr_dict are reshuffled here.
+            # ----------------------------------------------------
+
+            perm = np.random.permutation(n_tr)
+
+            X_tr_epoch = X_tr[perm]
+
+            y_tr_dict_epoch = {
+                key: value[perm]
+                for key, value in y_tr_dict.items()
+            }
+
             sum_loss_samples = 0.0
 
             sum_lat_samples = 0.0
@@ -1288,17 +1371,17 @@ class KerasCompatModel:
                 )
 
                 xb = self._to_tensor(
-                    X_tr[start:end]
+                    X_tr_epoch[start:end]
                 )
 
                 yb_lat = self._to_tensor(
-                    y_tr_dict[
+                    y_tr_dict_epoch[
                         "latency_ms"
                     ][start:end]
                 )
 
                 yb_pdr = self._to_tensor(
-                    y_tr_dict[
+                    y_tr_dict_epoch[
                         "pdr"
                     ][start:end]
                 )
