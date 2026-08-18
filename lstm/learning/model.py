@@ -1,23 +1,4 @@
-"""
-Neural network model definitions for RAT performance prediction.
 
-PyTorch implementation compatible with the existing project.
-
-Architecture:
-
-    Input
-       |
-    LSTM / GRU / SimpleRNN (64)
-       |
-    Dense(32, ReLU)
-       |
-       +------> latency_ms (Dense(1, sigmoid))
-       |
-       +------> pdr        (Dense(1, sigmoid))
-
-The implementation is designed to remain as close as possible
-to the original TensorFlow/Keras implementation.
-"""
 
 import copy
 import os
@@ -187,122 +168,87 @@ def init_forget_gate_bias(
 
 def init_keras_weights(module):
     """
-    Initialize PyTorch RNN layers to match Keras initialization
-    as closely as possible.
+    Initialize PyTorch layers approximately like Keras.
 
-    Keras:
-        kernel_initializer   = glorot_uniform
-        recurrent_initializer = orthogonal
-        bias_initializer     = zeros
+    Dense:
+        Glorot/Xavier uniform
+        zero bias
 
-    For LSTM/GRU, PyTorch stores the gate matrices concatenated
-    along dimension 0. Keras initializes each gate separately,
-    so we must initialize each gate block independently.
+    RNN:
+        input weights -> Xavier uniform
+        recurrent weights -> orthogonal
+        biases -> zero
+
+    IMPORTANT:
+        nn.LSTM / nn.GRU store all gates STACKED in a single
+        matrix:
+            weight_ih_l0 : (n_gates * hidden_size, input_size)
+            weight_hh_l0 : (n_gates * hidden_size, hidden_size)
+
+        Keras initializes each gate's kernel INDEPENDENTLY
+        (fan_out = hidden_size per gate, and a true square
+        (hidden_size, hidden_size) orthogonal matrix per gate).
+
+        Calling xavier_uniform_ / orthogonal_ directly on the
+        stacked matrix is WRONG:
+        - fan_out is computed as n_gates * hidden_size instead
+          of hidden_size, making Xavier-initialized weights too
+          small.
+        - orthogonal_ on the stacked (n_gates*hidden, hidden)
+          matrix produces a matrix that is only "semi-orthogonal"
+          as a whole -- each individual gate block is NOT
+          orthogonal anymore.
+
+        We therefore split each weight matrix into its n_gates
+        chunks along dim 0 and initialize each chunk
+        independently, exactly like Keras.
     """
 
-    if isinstance(module, nn.LSTM):
-        with torch.no_grad():
+    if isinstance(
+        module,
+        (nn.LSTM, nn.GRU, nn.RNN),
+    ):
 
-            # ------------------------------------------------------------
-            # LSTM input weights
-            # ------------------------------------------------------------
-            # PyTorch shape:
-            #     (4 * hidden_size, input_size)
-            #
-            # Keras initializes each gate independently:
-            #     (hidden_size, input_size)
-            # ------------------------------------------------------------
-            for name, parameter in module.named_parameters():
+        if isinstance(module, nn.LSTM):
+            n_gates = 4
+        elif isinstance(module, nn.GRU):
+            n_gates = 3
+        else:
+            n_gates = 1
 
-                if "weight_ih" in name:
-                    hidden_size = parameter.shape[0] // 4
+        for name, parameter in module.named_parameters():
 
-                    for gate in range(4):
-                        start = gate * hidden_size
-                        end = (gate + 1) * hidden_size
+            if "weight_ih" in name:
 
-                        nn.init.xavier_uniform_(
-                            parameter[start:end]
-                        )
+                for chunk in parameter.data.chunk(n_gates, dim=0):
+                    nn.init.xavier_uniform_(chunk)
 
-                # --------------------------------------------------------
-                # LSTM recurrent weights
-                # --------------------------------------------------------
-                # PyTorch shape:
-                #     (4 * hidden_size, hidden_size)
-                #
-                # Keras initializes each gate with its own orthogonal
-                # matrix of shape:
-                #     (hidden_size, hidden_size)
-                # --------------------------------------------------------
-                elif "weight_hh" in name:
-                    hidden_size = parameter.shape[0] // 4
+            elif "weight_hh" in name:
 
-                    for gate in range(4):
-                        start = gate * hidden_size
-                        end = (gate + 1) * hidden_size
+                for chunk in parameter.data.chunk(n_gates, dim=0):
+                    nn.init.orthogonal_(chunk)
 
-                        nn.init.orthogonal_(
-                            parameter[start:end]
-                        )
+            elif "bias" in name:
 
-                # --------------------------------------------------------
-                # Biases
-                # --------------------------------------------------------
-                elif "bias" in name:
-                    nn.init.zeros_(parameter)
+                nn.init.zeros_(
+                    parameter
+                )
 
-    elif isinstance(module, nn.GRU):
-        with torch.no_grad():
+    elif isinstance(
+        module,
+        nn.Linear,
+    ):
 
-            # GRU has 3 gates
-            for name, parameter in module.named_parameters():
-
-                if "weight_ih" in name:
-                    hidden_size = parameter.shape[0] // 3
-
-                    for gate in range(3):
-                        start = gate * hidden_size
-                        end = (gate + 1) * hidden_size
-
-                        nn.init.xavier_uniform_(
-                            parameter[start:end]
-                        )
-
-                elif "weight_hh" in name:
-                    hidden_size = parameter.shape[0] // 3
-
-                    for gate in range(3):
-                        start = gate * hidden_size
-                        end = (gate + 1) * hidden_size
-
-                        nn.init.orthogonal_(
-                            parameter[start:end]
-                        )
-
-                elif "bias" in name:
-                    nn.init.zeros_(parameter)
-
-    elif isinstance(module, nn.RNN):
-        with torch.no_grad():
-
-            # SimpleRNN has only one recurrent matrix
-            for name, parameter in module.named_parameters():
-
-                if "weight_ih" in name:
-                    nn.init.xavier_uniform_(parameter)
-
-                elif "weight_hh" in name:
-                    nn.init.orthogonal_(parameter)
-
-                elif "bias" in name:
-                    nn.init.zeros_(parameter)
-
-    elif isinstance(module, nn.Linear):
-        nn.init.xavier_uniform_(module.weight)
+        nn.init.xavier_uniform_(
+            module.weight
+        )
 
         if module.bias is not None:
-            nn.init.zeros_(module.bias)
+
+            nn.init.zeros_(
+                module.bias
+            )
+
 
 # ============================================================================
 # RNN NETWORK
@@ -417,18 +363,19 @@ class _RATNet(nn.Module):
                 self.rnn,
                 hidden_size,
             )
-
     # ========================================================================
     # FORWARD
     # ========================================================================
 
     def forward(self, x):
 
-        # x:
-        #
-        # (batch, timesteps, features)
+        if self.model_type == "lstm":
 
-        output, _ = self.rnn(x)
+            output, (h_n, c_n) = self.rnn(x)
+
+        else:
+
+            output, h_n = self.rnn(x)
 
         # Equivalent to:
         #
@@ -445,18 +392,66 @@ class _RATNet(nn.Module):
         )
 
         # latency_ms
+
         latency = torch.sigmoid(
             self.latency_head(hidden)
         )
 
         # pdr
+
         pdr = torch.sigmoid(
             self.pdr_head(hidden)
         )
 
         return latency, pdr
 
+    # ========================================================================
+    # FORWARD DEBUG
+    # ========================================================================
 
+    def forward_debug(self, x):
+
+        output, state = self.rnn(x)
+
+        last_step = output[:, -1, :]
+
+        dense_linear = self.dense(last_step)
+
+        hidden = F.relu(dense_linear)
+
+        latency_linear = self.latency_head(hidden)
+        pdr_linear = self.pdr_head(hidden)
+
+        latency = torch.sigmoid(latency_linear)
+        pdr = torch.sigmoid(pdr_linear)
+
+        result = {
+            "rnn_output": output,
+            "last_step": last_step,
+            "dense_linear": dense_linear,
+            "dense_relu": hidden,
+            "latency_linear": latency_linear,
+            "pdr_linear": pdr_linear,
+            "latency_sigmoid": latency,
+            "pdr_sigmoid": pdr,
+        }
+
+        if self.model_type == "lstm":
+
+            h_n, c_n = state
+
+            result["hidden_state"] = h_n
+            result["cell_state"] = c_n
+
+        elif self.model_type == "gru":
+
+            result["hidden_state"] = state
+
+        elif self.model_type == "rnn":
+
+            result["hidden_state"] = state
+
+        return result
 # ============================================================================
 # CALLBACK
 # ============================================================================
@@ -950,58 +945,104 @@ class KerasCompatModel:
         self,
         X,
         y_dict,
+        batch_size=32,
     ):
+        """
+        Evaluate loss + metrics over X / y_dict.
+
+        IMPORTANT (Keras parity):
+        Keras' model.evaluate() / validation step during fit()
+        processes data in chunks of `batch_size` and, for a
+        custom metric function passed via metrics=[rmse], wraps
+        it in a MeanMetricWrapper that computes the metric PER
+        BATCH and then takes a batch-size-weighted AVERAGE of
+        those per-batch values.
+
+        sqrt() is concave, so:
+
+            mean(sqrt(mse_batch_1), sqrt(mse_batch_2), ...)
+                <=
+            sqrt(mean(mse_batch_1, mse_batch_2, ...))
+
+        Computing a single sqrt() over the aggregated MSE (as a
+        previous version of this function did) therefore gives a
+        RMSE that is systematically slightly HIGHER than Keras'.
+        Loss (MSE) itself is linear, so aggregation order does not
+        matter there -- only the RMSE metric is affected.
+
+        We replicate Keras exactly by chunking through the data
+        and accumulating a weighted average of per-batch RMSE.
+        """
 
         self.net.eval()
 
+        X = np.asarray(X)
+
+        n = len(X)
+
+        batch_size = max(int(batch_size), 1)
+
+        sum_loss = 0.0
+        sum_lat = 0.0
+        sum_pdr = 0.0
+        sum_lat_rmse = 0.0
+        sum_pdr_rmse = 0.0
+        total_samples = 0
+
         with torch.no_grad():
 
-            xb = self._to_tensor(
-                X
-            )
+            for start in range(0, n, batch_size):
 
-            yb_lat = self._to_tensor(
-                y_dict["latency_ms"]
-            )
+                end = min(start + batch_size, n)
+                current_batch_size = end - start
 
-            yb_pdr = self._to_tensor(
-                y_dict["pdr"]
-            )
+                xb = self._to_tensor(X[start:end])
 
-            (
-                total,
-                loss_lat,
-                loss_pdr,
-            ) = self._forward_loss(
-                xb,
-                yb_lat,
-                yb_pdr,
-            )
+                yb_lat = self._to_tensor(
+                    y_dict["latency_ms"][start:end]
+                )
 
-            lat_rmse = float(
-                torch.sqrt(
-                    torch.clamp(
-                        loss_lat,
-                        min=0.0,
-                    )
-                ).item()
-            )
+                yb_pdr = self._to_tensor(
+                    y_dict["pdr"][start:end]
+                )
 
-            pdr_rmse = float(
-                torch.sqrt(
-                    torch.clamp(
-                        loss_pdr,
-                        min=0.0,
-                    )
-                ).item()
-            )
+                (
+                    total,
+                    loss_lat,
+                    loss_pdr,
+                ) = self._forward_loss(
+                    xb,
+                    yb_lat,
+                    yb_pdr,
+                )
+
+                batch_lat_rmse = float(
+                    torch.sqrt(
+                        torch.clamp(loss_lat, min=0.0)
+                    ).item()
+                )
+
+                batch_pdr_rmse = float(
+                    torch.sqrt(
+                        torch.clamp(loss_pdr, min=0.0)
+                    ).item()
+                )
+
+                sum_loss += total.item() * current_batch_size
+                sum_lat += loss_lat.item() * current_batch_size
+                sum_pdr += loss_pdr.item() * current_batch_size
+                sum_lat_rmse += batch_lat_rmse * current_batch_size
+                sum_pdr_rmse += batch_pdr_rmse * current_batch_size
+                total_samples += current_batch_size
+
+        safe_total = max(total_samples, 1)
 
         return [
-            float(total.item()),
-            float(loss_lat.item()),
-            float(loss_pdr.item()),
-            lat_rmse,
-            pdr_rmse,
+            sum_loss / safe_total,
+            sum_lat / safe_total,
+            sum_pdr / safe_total,
+            sum_lat_rmse / safe_total,
+            sum_pdr_rmse / safe_total,
         ]
 
     def evaluate(
@@ -1132,6 +1173,23 @@ class KerasCompatModel:
             and hasattr(x, "y_data_dict")
         ):
 
+            # ----------------------------------------------------
+            # Keras parity note:
+            #
+            # The original TF DataStreamGenerator subclasses
+            # keras.utils.Sequence WITHOUT overriding
+            # on_epoch_end(). Per the Keras docs, the `shuffle`
+            # argument to fit() is also ignored entirely when x
+            # is a generator/Sequence. Net effect: TF NEVER
+            # shuffles batches for this code path -- batches are
+            # always requested in fixed index order (0, 1, 2, ...).
+            #
+            # We must NOT shuffle here either, or PyTorch would
+            # diverge from TF for automatic_train/incremental_train.
+            # ----------------------------------------------------
+
+            is_generator_input = True
+
             X_arr = np.asarray(
                 x.X_data
             )
@@ -1148,6 +1206,8 @@ class KerasCompatModel:
             )
 
         else:
+
+            is_generator_input = False
 
             X_arr = np.asarray(x)
 
@@ -1194,28 +1254,40 @@ class KerasCompatModel:
 
             n = len(X_arr)
 
-            n_val = int(
-                round(
-                    n * validation_split
+            # ----------------------------------------------------
+            # EXACT Keras split formula (data_adapter.py):
+            #
+            #   split_at = int(math.floor(n * (1 - validation_split)))
+            #   train = arrays[:split_at]
+            #   val   = arrays[split_at:]
+            #
+            # NOTE: this is floor(n * (1 - split)), NOT
+            # round(n * split). The two can differ by one
+            # sample depending on n and validation_split.
+            # ----------------------------------------------------
+
+            split_at = int(
+                np.floor(
+                    n * (1.0 - validation_split)
                 )
             )
 
-            n_val = min(
-                max(n_val, 0),
+            split_at = min(
+                max(split_at, 0),
                 n,
             )
 
             X_tr = X_arr[
-                :n - n_val
+                :split_at
             ]
 
             X_val = X_arr[
-                n - n_val:
+                split_at:
             ]
 
             y_tr_dict = {
                 key: value[
-                    :n - n_val
+                    :split_at
                 ]
                 for key, value in (
                     y_dict.items()
@@ -1224,7 +1296,7 @@ class KerasCompatModel:
 
             y_val_dict = {
                 key: value[
-                    n - n_val:
+                    split_at:
                 ]
                 for key, value in (
                     y_dict.items()
@@ -1297,22 +1369,43 @@ class KerasCompatModel:
             # default (shuffle=True). The validation split was
             # already taken from the tail BEFORE shuffling, so
             # only X_tr / y_tr_dict are reshuffled here.
+            #
+            # BUT: when the input is a DataStreamGenerator
+            # (Keras Sequence equivalent), Keras NEVER shuffles
+            # -- the `shuffle` kwarg is ignored for generators,
+            # and our Sequence doesn't override on_epoch_end().
+            # We must match that: no shuffle for generator input.
             # ----------------------------------------------------
 
-            perm = np.random.permutation(n_tr)
+            if not is_generator_input:
 
-            X_tr_epoch = X_tr[perm]
+                perm = np.random.permutation(n_tr)
 
-            y_tr_dict_epoch = {
-                key: value[perm]
-                for key, value in y_tr_dict.items()
-            }
+                X_tr_epoch = X_tr[perm]
+
+                y_tr_dict_epoch = {
+                    key: value[perm]
+                    for key, value in y_tr_dict.items()
+                }
+
+            else:
+
+                X_tr_epoch = X_tr
+
+                y_tr_dict_epoch = y_tr_dict
 
             sum_loss_samples = 0.0
 
             sum_lat_samples = 0.0
 
             sum_pdr_samples = 0.0
+
+            # Weighted sum of PER-BATCH RMSE (Keras metric parity
+            # -- see _evaluate_arrays docstring for why this must
+            # be tracked separately from sum_lat_samples/sum_pdr_samples).
+            sum_lat_rmse_samples = 0.0
+
+            sum_pdr_rmse_samples = 0.0
 
             total_samples = 0
 
@@ -1453,6 +1546,16 @@ class KerasCompatModel:
                     * current_batch_size
                 )
 
+                sum_lat_rmse_samples += (
+                    float(np.sqrt(max(loss_lat.item(), 0.0)))
+                    * current_batch_size
+                )
+
+                sum_pdr_rmse_samples += (
+                    float(np.sqrt(max(loss_pdr.item(), 0.0)))
+                    * current_batch_size
+                )
+
                 total_samples += (
                     current_batch_size
                 )
@@ -1489,6 +1592,32 @@ class KerasCompatModel:
                         )
                     )
 
+                    # ------------------------------------------------
+                    # RMSE shown live must use the SAME running
+                    # batch-weighted-average-of-per-batch-RMSE
+                    # logic as the final epoch metric (see
+                    # sum_lat_rmse_samples / sum_pdr_rmse_samples
+                    # below) -- not sqrt() of the cumulative MSE.
+                    # Otherwise the live bar and the logged/history
+                    # value disagree with each other.
+                    # ------------------------------------------------
+
+                    curr_lat_rmse = (
+                        sum_lat_rmse_samples
+                        / max(
+                            total_samples,
+                            1,
+                        )
+                    )
+
+                    curr_pdr_rmse = (
+                        sum_pdr_rmse_samples
+                        / max(
+                            total_samples,
+                            1,
+                        )
+                    )
+
                     pbar.set_postfix(
                         {
                             "loss":
@@ -1501,10 +1630,10 @@ class KerasCompatModel:
                                 f"{curr_pdr:.4f}",
 
                             "lat_rmse":
-                                f"{np.sqrt(max(curr_lat, 0.0)):.4f}",
+                                f"{curr_lat_rmse:.4f}",
 
                             "pdr_rmse":
-                                f"{np.sqrt(max(curr_pdr, 0.0)):.4f}",
+                                f"{curr_pdr_rmse:.4f}",
                         }
                     )
 
@@ -1544,24 +1673,10 @@ class KerasCompatModel:
                     train_pdr_loss,
 
                 "latency_ms_rmse":
-                    float(
-                        np.sqrt(
-                            max(
-                                train_lat_loss,
-                                0.0,
-                            )
-                        )
-                    ),
+                    sum_lat_rmse_samples / safe_total,
 
                 "pdr_rmse":
-                    float(
-                        np.sqrt(
-                            max(
-                                train_pdr_loss,
-                                0.0,
-                            )
-                        )
-                    ),
+                    sum_pdr_rmse_samples / safe_total,
             }
 
             # --------------------------------------------------------
@@ -1582,6 +1697,7 @@ class KerasCompatModel:
                 ) = self._evaluate_arrays(
                     X_val,
                     y_val_dict,
+                    batch_size=step_batch_size,
                 )
 
                 logs.update(

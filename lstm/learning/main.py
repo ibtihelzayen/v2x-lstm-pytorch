@@ -38,27 +38,6 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning)
 
-
-# ===========================================================================
-# MODIFICATION 1
-# ===========================================================================
-# AVANT :
-#
-# from keras.callbacks import EarlyStopping, Callback
-# from keras.models import load_model
-#
-# Ces imports ne sont plus nécessaires car le projet utilise maintenant
-# PyTorch.
-#
-# EarlyStopping et Callback ont été recréés dans learning.model.py
-# sous forme de classes compatibles avec l'ancien code Keras.
-#
-# load_model est également notre fonction PyTorch-compatible définie
-# dans learning.model.py.
-#
-# On importe donc directement ces éléments depuis learning.model.
-# ===========================================================================
-
 from learning.model import (
     build_model,
     automatic_train,
@@ -67,6 +46,8 @@ from learning.model import (
     EarlyStopping,
     Callback,
     set_seed,
+    set_deterministic,
+    
 )
 
 
@@ -187,12 +168,8 @@ def parse_args():
     parser.add_argument("--epochs", type=int, help="Number of training epochs (default: 100)")
     parser.add_argument("--model", type=str, required=True, choices=['lstm', 'gru', 'rnn'],
                         help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)")
-    parser.add_argument(
-    "--seed",
-    type=int,
-    default=42,
-    help="Random seed for reproducibility"
-)
+    parser.add_argument("--seed", type=int, default=42, 
+                        help="Random seed for reproducibility (default: 42)")
     return parser.parse_args()
 
 
@@ -310,8 +287,7 @@ def main():
     ensure_dir_exists(config.OUTPUT_DIR)
 
     args = parse_args()
-    set_seed(args.seed)
-
+    SEED = args.seed
     PATH = args.data
     PATH_NEW = args.new_data
     RAT = args.rat
@@ -319,7 +295,9 @@ def main():
     DATA_NPZ = args.npz
     epochs = args.epochs if args.epochs else EPOCHS
     tx_interval = get_tx_interval_ms(RAT)
-
+    set_seed(SEED)
+    set_deterministic(True)
+    print(f"Random seed: {args.seed}")
     # Validate input path
     if PATH and not os.path.exists(PATH):
         raise ValueError(f"Training data path not found: {PATH}")
