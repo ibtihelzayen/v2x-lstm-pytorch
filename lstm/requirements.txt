@@ -1,0 +1,11 @@
+torch
+pandas
+numpy
+scikit-learn
+matplotlib
+tqdm
+folium
+scipy
+tabulate
+python-dotenv
+simpy
